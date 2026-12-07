@@ -64,3 +64,49 @@ export function parseBatchInstruction<TProgram extends string>(
 
     return { ...rawBatchInstruction, instructions };
 }
+
+/**
+ * Validates the batch envelope against an explicit instruction-type allowlist
+ * and caller-supplied resource limits before decoding the inner instructions.
+ * This does not approve token amounts, account roles or execution effects.
+ */
+export function reviewBatchInstruction<TProgram extends string>(
+    instruction: Instruction<TProgram> & InstructionWithData<ReadonlyUint8Array>,
+    policy: {
+        allowedDiscriminators: readonly number[];
+        maxInstructions: number;
+        maxDataBytes: number;
+        maxAccounts: number;
+    },
+): ReturnType<typeof parseBatchInstruction<TProgram>> {
+    for (const limit of [policy.maxInstructions, policy.maxDataBytes, policy.maxAccounts]) {
+        if (!Number.isSafeInteger(limit) || limit < 0) throw new Error('Invalid batch review limit.');
+    }
+    if (String(instruction.programAddress) !== String(TOKEN_PROGRAM_ADDRESS) || instruction.data[0] !== BATCH_DISCRIMINATOR) {
+        throw new Error('Expected a Token batch instruction.');
+    }
+    if (instruction.data.length > policy.maxDataBytes || (instruction.accounts?.length ?? 0) > policy.maxAccounts) {
+        throw new Error('Batch exceeds review resource limits.');
+    }
+    const { data } = generatedParseBatchInstruction(instruction).data;
+    if (data.length === 0 || data.length > policy.maxInstructions) {
+        throw new Error('Invalid batch instruction count.');
+    }
+    const allowed = new Set(policy.allowedDiscriminators);
+    let accountCount = 0;
+    for (const inner of data) {
+        const discriminator = inner.instructionData[0];
+        if (discriminator === undefined || discriminator === BATCH_DISCRIMINATOR || !allowed.has(discriminator)) {
+            throw new Error('Batch contains an unapproved instruction discriminator.');
+        }
+        accountCount += inner.numberOfAccounts;
+    }
+    if (accountCount !== (instruction.accounts?.length ?? 0)) {
+        throw new Error('Batch account count does not match encoded account counts.');
+    }
+    const canonical = generatedGetBatchInstruction({ data }).data;
+    if (canonical.length !== instruction.data.length || !canonical.every((byte, index) => byte === instruction.data[index])) {
+        throw new Error('Batch data is not canonically encoded.');
+    }
+    return parseBatchInstruction(instruction);
+}
